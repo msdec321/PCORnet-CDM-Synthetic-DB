@@ -330,11 +330,29 @@ print.pcornet_summary <- function(x, ...) {
   })
 }
 
-.write_table_batched <- function(con, table_name, data, overwrite = TRUE, batch_size = 10000) {
+.write_table_batched <- function(con, table_name, data, overwrite = TRUE,
+                                 batch_size = 10000, preserve_schema = FALSE) {
   n_rows <- nrow(data)
   if (n_rows == 0) return(invisible(NULL))
 
   table_id <- DBI::Id(schema = "dbo", table = table_name)
+
+  # A table whose DDL was deployed from the CDM specification must not be
+  # dropped. dbWriteTable() infers its own types from the data frame, which
+  # widens every character column to varchar(255), turns every number into a
+  # float, drops NOT NULL, and loses keys and defaults. Emptying the table
+  # keeps the deployed definition intact.
+  if (preserve_schema && DBI::dbExistsTable(con, table_id)) {
+    if (overwrite) {
+      qualified <- paste0("dbo.", DBI::dbQuoteIdentifier(con, table_name))
+      tryCatch(DBI::dbExecute(con, paste("TRUNCATE TABLE", qualified)),
+               error = function(e) DBI::dbExecute(con, paste("DELETE FROM", qualified)))
+    }
+    for (i in seq(1, n_rows, by = batch_size)) {
+      DBI::dbAppendTable(con, table_id, data[i:min(i + batch_size - 1, n_rows), ])
+    }
+    return(invisible(NULL))
+  }
 
   if (overwrite) {
     tryCatch(DBI::dbRemoveTable(con, table_id), error = function(e) NULL)

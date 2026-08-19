@@ -2,6 +2,7 @@
 
 S3method(print,pcornet_summary)
 export(DEFAULT_SOURCES)
+export(SYNTHEA_LOADABLE_TABLES)
 export(create_pcornet_database)
 export(export_to_csv)
 export(get_database_summary)

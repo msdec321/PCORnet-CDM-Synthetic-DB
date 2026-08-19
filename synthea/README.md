@@ -105,6 +105,7 @@ The converter uses these Synthea CSV files:
 | `immunizations.csv` | IMMUNIZATION |
 | `payer_transitions.csv` + `payers.csv` | ENROLLMENT |
 | `medications.csv` + `mappings/rxnorm_ndc.csv` | DISPENSING |
+| `medications.csv` + `encounters.csv` | MED_ADMIN (derived) |
 
 ### How observations are routed
 
@@ -176,9 +177,55 @@ also crosswalked into `VITAL.SMOKING` via `SYNTHEA_SMOKING_MAP`. `TOBACCO` and
 `TOBACCO_TYPE` stay NULL — Synthea reports smoking only, which says nothing
 about smokeless tobacco.
 
-Synthea does not model medication administration events — no eMAR, no dose
-administered, no route, no administration times — so `MED_ADMIN` has no source
-here and is left empty.
+### How medication administration is derived
+
+Synthea models prescribing, not the MAR: there is no administration file, no
+dose given, no route and no administration time. `MED_ADMIN` is therefore
+derived rather than mapped, from the prescriptions written in an inpatient
+setting.
+
+**Only IP, ED and IS encounters contribute.** An ambulatory prescription is
+filled at a retail pharmacy and taken at home, so it never produces an
+administration record. This matches the reference CDW, whose `MED_ADMIN` holds
+only these three encounter types.
+
+**Most rows carry a `PRESCRIBINGID`, but not all.** The CDM defines it as a
+foreign key to `PRESCRIBING`, and it is populated wherever a parent order
+exists. About 15% of rows are floor stock — analgesics, antiemetics,
+anticoagulant flushes, induction agents, perioperative antibiotics — given
+without a discrete patient order, and carry an empty `PRESCRIBINGID`. Their
+drugs are drawn from Synthea's own vocabulary, so every code is one that
+already appears elsewhere in the database.
+
+**Doses fall inside the stay.** Synthea records most inpatient medications as
+point events — `START` equals `STOP` for the median inpatient order, and 5.9%
+of all orders have no `STOP` at all — so the prescription usually carries no
+course to spread doses over. Where the source states a course, doses fall in
+its overlap with the encounter; where it does not, the stay itself is the
+window. Without that fallback every inpatient order would collapse to a single
+dose no matter how long the patient was there.
+
+**The schedule comes from the route.** Oral therapy continues for the length of
+an admission; a parenteral course is finite; a patch is changed every few days.
+Within a route the exact interval is derived from the RxNorm code, so a drug
+keeps one schedule across every encounter and loads stay reproducible. Cycle
+chemotherapy, contrast and rescue agents are capped at a single dose — without
+that cap the stay-length fallback puts patients on twice-daily cisplatin for
+three weeks.
+
+`MEDADMIN_DOSE_ADMIN`, `MEDADMIN_DOSE_ADMIN_UNIT` and `MEDADMIN_ROUTE` are
+parsed out of the RxNorm drug name, which carries the strength and dose form
+inline. A strength written only as a ratio ("albuterol 0.83 MG/ML Inhalation
+Solution") is a concentration, not a dose, and yields NULL; so does a strength
+below 1, because `MEDADMIN_DOSE_ADMIN` is an int column and 0.075 MG would
+store as 0 and read as nothing given.
+
+`MEDADMIN_STOP_DATE` and `MEDADMIN_STOP_TIME` stay NULL: a dose is given at a
+point in time. The reference CDW leaves both null on all of its rows too.
+
+`UID`, `MPI_LID` and `MPI_SRC` stay NULL. This table keeps the CDM DDL, where
+`UID` is an int, while the loader's UID is the `PAT…` string it shares with
+`PATID` and so cannot be stored there.
 
 ## Loading Selected Tables
 

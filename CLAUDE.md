@@ -94,6 +94,9 @@ dbs <- create_pcornet_database(mode = "synthea", synthea_dir = "path/to/csv",
 - `IMMUNIZATION`: Administered vaccine doses with CVX codes
 - `ENROLLMENT`: Insurance coverage periods (`ENR_BASIS = 'I'`)
 - `DISPENSING`: Medication dispensings with NDC codes, one row per prescription
+- `MED_ADMIN`: Inpatient medication administrations, derived from the
+  prescriptions written on IP/ED/IS encounters. ~85% link back to a parent
+  order via `PRESCRIBINGID`; the rest are floor stock with no order.
 - `PROVIDER`: Provider directory
 
 ### Key Identifiers

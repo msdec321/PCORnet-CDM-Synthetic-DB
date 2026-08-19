@@ -9,7 +9,7 @@ SYNTHEA_LOADABLE_TABLES <- c(
   "EnterpriseRecords", "EnterpriseRecords_Ext", "Mpi", "MPI_Src",
   "DEMOGRAPHIC", "DEATH", "ENCOUNTER", "CONDITION", "DIAGNOSIS",
   "PRESCRIBING", "PROCEDURES", "LAB_RESULT_CM", "VITAL", "OBS_CLIN",
-  "IMMUNIZATION", "ENROLLMENT", "DISPENSING", "PROVIDER"
+  "IMMUNIZATION", "ENROLLMENT", "DISPENSING", "MED_ADMIN", "PROVIDER"
 )
 
 #' Load encounter type mappings
@@ -147,6 +147,167 @@ if (map_file == "") {
   provider_ids[((slot - 1) %% length(provider_ids)) + 1]
 }
 
+#' Parse an administered dose and unit out of a Synthea drug name
+#'
+#' Synthea names drugs with RxNorm clinical-drug strings, which carry the
+#' strength inline ("lisinopril 10 MG Oral Tablet"). Two shapes appear:
+#' a volume-prefixed injection ("10 ML Furosemide 10 MG/ML Injection"), where
+#' the administered amount is the volume, and a plain oral strength, where it
+#' is the first absolute amount. A strength written only as a ratio
+#' ("albuterol 0.83 MG/ML Inhalation Solution", "sodium fluoride 0.0272 MG/MG
+#' Oral Gel") is a concentration, not a dose, and yields NA rather than a
+#' number the source never stated.
+#' @keywords internal
+.parse_med_dose <- function(description) {
+  n <- length(description)
+  dose <- rep(NA_real_, n)
+  unit <- rep(NA_character_, n)
+
+  # Volume-prefixed injectables: the leading "N ML" is what gets given.
+  vol <- regmatches(description,
+                    regexpr("^(NDA[0-9]+ )?[0-9]+(\\.[0-9]+)?\\s*ML\\b",
+                            description, ignore.case = TRUE))
+  has_vol <- grepl("^(NDA[0-9]+ )?[0-9]+(\\.[0-9]+)?\\s*ML\\b",
+                   description, ignore.case = TRUE)
+  if (any(has_vol)) {
+    dose[has_vol] <- as.numeric(sub("^(NDA[0-9]+ )?([0-9.]+).*$", "\\2", vol))
+    unit[has_vol] <- "mL"
+  }
+
+  # Otherwise the first strength that is not the numerator of a ratio. The
+  # negative lookahead is what keeps "MG/ML" and "MG/HR" out.
+  rest <- !has_vol
+  if (any(rest)) {
+    pat <- "([0-9]+(?:\\.[0-9]+)?)\\s*(MG|MCG|UG|UNT|MEQ|G)\\b(?!\\s*/)"
+    m <- regmatches(description[rest],
+                    regexpr(pat, description[rest], ignore.case = TRUE, perl = TRUE))
+    found <- regexpr(pat, description[rest], ignore.case = TRUE, perl = TRUE) > 0
+    d <- rep(NA_real_, sum(rest)); u <- rep(NA_character_, sum(rest))
+    if (length(m)) {
+      d[found] <- as.numeric(sub("^([0-9.]+).*$", "\\1", m))
+      u[found] <- SYNTHEA_DOSE_UNIT_MAP[toupper(sub("^[0-9.]+\\s*", "", m))]
+    }
+    dose[rest] <- d; unit[rest] <- u
+  }
+
+  # MEDADMIN_DOSE_ADMIN is an int column, so a sub-unit strength would
+  # truncate to zero. Reporting no dose is truer than reporting none given.
+  dose[!is.na(dose) & dose < 1] <- NA_real_
+  unit[is.na(dose)] <- NA_character_
+  list(dose = round(dose), unit = unit)
+}
+
+#' Synthea strength units mapped to the PCORnet dose-unit valueset
+#' @keywords internal
+SYNTHEA_DOSE_UNIT_MAP <- c(
+  MG = "mg", MCG = "ug", UG = "ug", UNT = "U", MEQ = "meq", G = "g", ML = "mL"
+)
+
+#' Infer a PCORnet MEDADMIN_ROUTE from a Synthea drug name
+#'
+#' RxNorm dose forms name the route often enough to map directly. Injectables
+#' are the exception: the form says "Injection" without saying where, so the
+#' agents that are given subcutaneously in practice are matched by name and
+#' everything else falls to intravenous, which is how the great majority of
+#' inpatient injectables are actually administered.
+#' @keywords internal
+.parse_med_route <- function(description) {
+  d <- tolower(description)
+  subq <- "insulin|epoetin|glargine|lispro|aspart|detemir|degludec|heparin|enoxaparin|filgrastim|semaglutide|liraglutide"
+  # Ordered: the first match wins, so "Oral Gel" resolves to ORAL before the
+  # topical rule can claim it.
+  ifelse(grepl("nasal", d),                              "NASAL",
+  ifelse(grepl("ophthalmic|eye drop", d),                "OPHTHALMIC",
+  ifelse(grepl("otic|ear drop", d),                      "OTIC",
+  ifelse(grepl("oral|chewable|sublingual|buccal|troche", d), "ORAL",
+  ifelse(grepl("transdermal|patch", d),                  "TRANSDERMAL",
+  ifelse(grepl("inhal|respiratory|metered dose|nebuli",  d), "RESPIRATORY_TRACT",
+  ifelse(grepl("rectal|suppositor", d),                  "RECTAL",
+  ifelse(grepl("vaginal|intrauterine", d),               "VAGINAL",
+  ifelse(grepl("intramuscular|auto-injector", d),        "INTRAMUSCULAR",
+  ifelse(grepl("implant", d),                            "SUBCUTANEOUS",
+  ifelse(grepl("mucosal", d),                            "OROMUCOSAL",
+  ifelse(grepl("inject|prefilled|infusion|intravenous", d),
+         ifelse(grepl(subq, d), "SUBCUTANEOUS", "INTRAVENOUS"),
+  ifelse(grepl("topical|cream|ointment|lotion", d),      "TOPICAL",
+         NA_character_)))))))))))))
+}
+
+#' Dosing schedule for an administration, held constant per drug
+#'
+#' Synthea records no sig, so the schedule has to be assigned. Route carries
+#' most of the signal: oral maintenance therapy continues for the length of an
+#' admission, a parenteral course is finite, and a patch is changed every few
+#' days. Within a route the exact interval is derived from the RxNorm code
+#' rather than drawn at random, so a given drug keeps one schedule across every
+#' encounter the way a real formulary would, and loads stay reproducible.
+#'
+#' `max_doses` is what keeps the result clinically sensible. Without it, the
+#' fallback that spreads an undated order over the whole stay would put a
+#' patient on twice-daily cisplatin for three weeks.
+#' @keywords internal
+.med_admin_schedule <- function(rxcui, route, description) {
+  n <- length(route)
+  bucket <- suppressWarnings(as.numeric(rxcui)) %% 10
+  bucket[is.na(bucket)] <- 0L
+  pick <- function(tbl, idx) tbl[bucket[idx] + 1L]
+
+  route <- ifelse(is.na(route), "ORAL", route)
+  standing <- route %in% c("ORAL", "RESPIRATORY_TRACT", "OPHTHALMIC", "OTIC",
+                           "NASAL", "TOPICAL", "OROMUCOSAL", "RECTAL")
+
+  interval <- rep(24, n)
+  interval[standing] <- pick(c(24, 24, 24, 24, 12, 12, 12, 8, 8, 6), standing)
+  interval[route == "SUBCUTANEOUS"] <- pick(c(24, 24, 12, 12, 12, 12, 8, 8, 8, 8),
+                                            route == "SUBCUTANEOUS")
+  interval[route == "INTRAVENOUS"]  <- pick(c(24, 24, 24, 12, 12, 12, 8, 8, 8, 6),
+                                            route == "INTRAVENOUS")
+  interval[route == "TRANSDERMAL"]  <- 72
+
+  # A course is not the admission. Oral therapy is continued throughout; an IV
+  # antibiotic runs days, an IM injection is a handful of doses, a patch is
+  # changed weekly.
+  max_doses <- rep(40L, n)
+  max_doses[route == "SUBCUTANEOUS"]  <- 21L
+  max_doses[route == "INTRAVENOUS"]   <- 15L
+  max_doses[route == "TRANSDERMAL"]   <- 7L
+  max_doses[route == "INTRAMUSCULAR"] <- 5L
+
+  # Cycle chemotherapy, contrast and rescue agents are given once and are the
+  # drugs the standing-schedule fallback gets most wrong.
+  max_doses[grepl(SYNTHEA_SINGLE_DOSE_PATTERN, description, ignore.case = TRUE)] <- 1L
+
+  list(interval = interval, max_doses = max_doses)
+}
+
+#' Drugs given as a single administration rather than on a standing schedule
+#' @keywords internal
+SYNTHEA_SINGLE_DOSE_PATTERN <- paste(
+  "cisplatin", "carboplatin", "oxaliplatin", "paclitaxel", "docetaxel",
+  "etoposide", "doxorubicin", "epirubicin", "daunorubicin", "cyclophosphamide",
+  "ifosfamide", "gemcitabine", "fluorouracil", "cytarabine", "methotrexate",
+  "vincristine", "vinblastine", "vinorelbine", "bleomycin", "irinotecan",
+  "topotecan", "pemetrexed", "bortezomib", "rituximab", "trastuzumab",
+  "bevacizumab", "pembrolizumab", "nivolumab", "leucovorin", "iohexol",
+  "gadolinium", "contrast", "naloxone", "glucagon", "auto-injector",
+  sep = "|"
+)
+
+#' Drugs plausibly given from floor stock rather than against a patient order
+#'
+#' Matched against Synthea's own vocabulary so every code is one that already
+#' appears elsewhere in the database. Analgesics, antiemetics, anticoagulant
+#' flushes, induction agents and perioperative antibiotics are the categories
+#' that in practice get administered without a discrete inpatient order.
+#' @keywords internal
+SYNTHEA_FLOOR_STOCK_PATTERN <- paste(
+  "acetaminophen", "ibuprofen", "morphine", "ondansetron", "heparin",
+  "sodium chloride", "diphenhydramine", "naloxone", "epinephrine", "lidocaine",
+  "ketorolac", "fentanyl", "hydromorphone", "midazolam", "dexamethasone",
+  "methylprednisolone", "furosemide", "cefazolin", "vancomycin", "ceftriaxone",
+  sep = "|"
+)
+
 #' Synthea findings for LOINC 72166-2 mapped to the PCORnet SMOKING valueset
 #' @keywords internal
 SYNTHEA_SMOKING_MAP <- c(
@@ -246,7 +407,7 @@ load_synthea_data <- function(synthea_dir, con_cdw, con_mpi,
   }
 
   conditions <- read_synthea_csv("conditions.csv", want("CONDITION"))
-  medications <- read_synthea_csv("medications.csv", want("PRESCRIBING", "DISPENSING"))
+  medications <- read_synthea_csv("medications.csv", want("PRESCRIBING", "DISPENSING", "MED_ADMIN"))
   procedures <- read_synthea_csv("procedures.csv", want("PROCEDURES"))
   observations <- read_synthea_csv("observations.csv", want("LAB_RESULT_CM", "VITAL", "OBS_CLIN"))
 
@@ -798,6 +959,237 @@ load_synthea_data <- function(synthea_dir, con_cdw, con_mpi,
 
     .write_table_batched(con_cdw, "DISPENSING", dispensing_df, overwrite = overwrite, batch_size = batch_size)
     cat("  DISPENSING:", nrow(dispensing_df), "records\n")
+  }
+
+  # ============================================================================
+  # CDW Database - MED_ADMIN  (derived; Synthea has no administration file)
+  # ============================================================================
+
+  # Synthea models prescribing, not the MAR, so there is no source file to map.
+  # Administrations are derived from the prescriptions that were written in an
+  # inpatient setting, which is where medications are actually given by staff
+  # and recorded. Two rules shape the result:
+  #
+  #   * Only IP, ED and IS encounters contribute. An ambulatory prescription is
+  #     filled at a retail pharmacy and taken at home, so it never produces an
+  #     administration record. This matches the reference CDW, whose MED_ADMIN
+  #     holds only these three encounter types.
+  #   * Not every administration traces to an order. Floor stock, induction
+  #     agents and perioperative antibiotics are given without a discrete
+  #     patient order, so a minority of rows carry no PRESCRIBINGID. The CDM
+  #     defines PRESCRIBINGID as a foreign key to PRESCRIBING and we populate
+  #     it wherever a parent order exists, which the reference CDW does not do:
+  #     its MAR and prescribing feeds come from different Clarity paths that
+  #     were never joined, leaving the column empty on all of its rows.
+
+  MEDADMIN_ORDER_ADMINISTERED_RATE <- 0.85  # inpatient orders that get given
+  MEDADMIN_FLOOR_STOCK_SHARE       <- 0.15  # share of rows with no parent order
+  MEDADMIN_MAX_DOSES_PER_ORDER     <- 40    # caps long hospice/SNF stays
+
+  if (want("MED_ADMIN") && nrow(medications) > 0 && nrow(encounters) > 0) {
+    # Sampling decides which orders were administered and which floor-stock
+    # events occurred. Seeding locally keeps MED_ADMIN identical across runs
+    # whether it is loaded on its own or alongside every other table. The
+    # stream is put back afterwards so that seeding here cannot shift the
+    # random draws of the tables loaded after it.
+    prior_seed <- if (exists(".Random.seed", envir = .GlobalEnv)) {
+      get(".Random.seed", envir = .GlobalEnv)
+    } else {
+      NULL
+    }
+    set.seed(20260819)
+
+    ts <- function(x) as.POSIXct(x, format = "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+
+    enc_i <- match(medications$ENCOUNTER, encounters$Id)
+    med_enc_type <- .map_encounter_type(encounters$ENCOUNTERCLASS[enc_i], enc_map)
+
+    eligible <- !is.na(enc_i) & !is.na(medications$PATID) &
+      !is.na(medications$ENCOUNTERID) & med_enc_type %in% c("IP", "ED", "IS")
+
+    ord <- medications[eligible, , drop = FALSE]
+    ord$enc_start <- ts(encounters$START[enc_i[eligible]])
+    ord$enc_stop  <- ts(encounters$STOP[enc_i[eligible]])
+    ord$rx_start  <- ts(ord$START)
+    ord$rx_stop   <- ts(ord$STOP)
+
+    cat("  MED_ADMIN:", format(nrow(ord), big.mark = ","),
+        "prescriptions written on IP/ED/IS encounters\n")
+
+    ord <- ord[runif(nrow(ord)) < MEDADMIN_ORDER_ADMINISTERED_RATE, , drop = FALSE]
+
+    # Doses fall inside the stay, never the whole prescription: an order written
+    # on the day of discharge runs on for weeks at home, and only the part that
+    # overlaps the encounter was given by staff.
+    #
+    # Synthea records most inpatient medications as point events rather than
+    # courses -- START equals STOP for the median inpatient order, and 5.9% of
+    # all orders have no STOP at all -- so the prescription frequently carries
+    # no duration to spread doses over. Where the source does state a course,
+    # the doses fall in its overlap with the stay. Where it does not, the drug
+    # was given over the admission and the stay itself is the window. Without
+    # the fallback every inpatient order would collapse to a single dose no
+    # matter how long the patient was there, which is the one clearly wrong
+    # answer: a 7-day admission does not mean one tablet.
+    has_course <- !is.na(ord$rx_stop) & ord$rx_stop > ord$rx_start
+    win_start <- pmax(ord$rx_start, ord$enc_start, na.rm = TRUE)
+    win_stop <- ord$enc_stop
+    win_stop[has_course] <- pmin(ord$rx_stop[has_course],
+                                 ord$enc_stop[has_course], na.rm = TRUE)
+    short <- is.na(win_stop) | win_stop < win_start
+    win_stop[short] <- win_start[short]
+
+    sched    <- .med_admin_schedule(ord$CODE, .parse_med_route(ord$DESCRIPTION),
+                                    ord$DESCRIPTION)
+    interval <- sched$interval
+    span_hr  <- as.numeric(difftime(win_stop, win_start, units = "hours"))
+    n_doses  <- pmin(floor(span_hr / interval) + 1L, sched$max_doses,
+                     MEDADMIN_MAX_DOSES_PER_ORDER)
+    n_doses[is.na(n_doses) | n_doses < 1L] <- 1L
+
+    row  <- rep(seq_len(nrow(ord)), n_doses)
+    dose_seq <- sequence(n_doses)
+
+    # A minute of drift per dose: a real MAR records when staff got to the
+    # patient, never the same clock time every round.
+    admin_at <- win_start[row] +
+      (dose_seq - 1L) * interval[row] * 3600 + (dose_seq - 1L) * 60
+
+    linked <- data.frame(
+      PATID         = ord$PATID[row],
+      ENCOUNTERID   = ord$ENCOUNTERID[row],
+      PRESCRIBINGID = ord$PRESCRIBINGID[row],
+      synthea_enc   = ord$ENCOUNTER[row],
+      rxcui         = as.character(ord$CODE[row]),
+      med_name      = ord$DESCRIPTION[row],
+      admin_at      = admin_at,
+      enc_start     = ord$enc_start[row],
+      enc_stop      = ord$enc_stop[row],
+      order_seq     = row,
+      dose_seq      = dose_seq,
+      stringsAsFactors = FALSE
+    )
+
+    # ---- Administrations with no parent order --------------------------------
+    n_floor <- round(nrow(linked) * MEDADMIN_FLOOR_STOCK_SHARE /
+                       (1 - MEDADMIN_FLOOR_STOCK_SHARE))
+    catalog <- unique(medications[grepl(SYNTHEA_FLOOR_STOCK_PATTERN,
+                                        medications$DESCRIPTION, ignore.case = TRUE),
+                                  c("CODE", "DESCRIPTION")])
+
+    if (n_floor > 0 && nrow(catalog) > 0) {
+      # Drawn from encounters that already had an administration, so floor stock
+      # lands on stays that were genuinely medicating a patient.
+      host <- linked[sample(nrow(linked), n_floor, replace = TRUE), ]
+      pick <- sample(nrow(catalog), n_floor, replace = TRUE)
+      floor_stock <- data.frame(
+        PATID         = host$PATID,
+        ENCOUNTERID   = host$ENCOUNTERID,
+        PRESCRIBINGID = "",
+        synthea_enc   = host$synthea_enc,
+        rxcui         = as.character(catalog$CODE[pick]),
+        med_name      = catalog$DESCRIPTION[pick],
+        admin_at      = host$admin_at + sample(-6:6, n_floor, replace = TRUE) * 3600,
+        enc_start     = host$enc_start,
+        enc_stop      = host$enc_stop,
+        order_seq     = nrow(ord) + seq_len(n_floor),
+        dose_seq      = 1L,
+        stringsAsFactors = FALSE
+      )
+      ma <- rbind(linked, floor_stock)
+    } else {
+      ma <- linked
+    }
+
+    # A dose cannot be given before the patient arrives or after they leave, and
+    # two things above can push one past the edge: the per-dose drift accumulates
+    # over a long course, and floor stock is jittered around its host row. Both
+    # are small, but an administration outside its own encounter window is the
+    # kind of contradiction data curation flags, so clamp rather than emit it.
+    outside <- ma$admin_at < ma$enc_start |
+      (!is.na(ma$enc_stop) & ma$admin_at > ma$enc_stop)
+    ma$admin_at <- pmax(ma$admin_at, ma$enc_start, na.rm = TRUE)
+    keep_stop <- !is.na(ma$enc_stop)
+    ma$admin_at[keep_stop] <- pmin(ma$admin_at[keep_stop], ma$enc_stop[keep_stop])
+    if (any(outside, na.rm = TRUE)) {
+      cat("  MED_ADMIN:", format(sum(outside, na.rm = TRUE), big.mark = ","),
+          "administration(s) clamped back into the encounter window\n")
+    }
+
+    # ---- Code system ---------------------------------------------------------
+    # Every Synthea drug carries an RxNorm code, so RX is the honest default.
+    # A minority is expressed as NDC or left unmapped to mirror a real MAR feed,
+    # where a scanned barcode does not always resolve to a normalised code, and
+    # so that consumers exercise all three branches of MEDADMIN_TYPE.
+    ndc_map <- .load_rxnorm_ndc_map()
+    draw <- runif(nrow(ma))
+    is_floor <- ma$PRESCRIBINGID == ""
+    ma$type <- ifelse(is_floor,
+                      ifelse(draw < 0.25, "OT", ifelse(draw < 0.40, "ND", "RX")),
+                      ifelse(draw < 0.10, "ND", "RX"))
+
+    ndc <- rep(NA_character_, nrow(ma))
+    want_ndc <- ma$type == "ND" & ma$rxcui %in% ndc_map$rxcui
+    if (any(want_ndc)) {
+      ndc[want_ndc] <- .assign_ndc(ma$rxcui[want_ndc], ndc_map,
+                                   seq_len(sum(want_ndc)) - 1L)
+    }
+    # An ND row whose CUI has no NDC has nothing to put in the column, so it
+    # falls back to the RxNorm code it already had.
+    ma$type[ma$type == "ND" & is.na(ndc)] <- "RX"
+
+    ma$code <- ifelse(ma$type == "ND", ndc,
+                      ifelse(ma$type == "RX", ma$rxcui, NA_character_))
+
+    parsed <- .parse_med_dose(ma$med_name)
+
+    med_admin_df <- data.frame(
+      MEDADMINID = paste0("MA", sprintf("%09d", ma$order_seq), ":", ma$dose_seq),
+      PATID = ma$PATID,
+      ENCOUNTERID = ma$ENCOUNTERID,
+      PRESCRIBINGID = ma$PRESCRIBINGID,
+      MEDADMIN_PROVIDERID = .map_encounter_provider(ma$synthea_enc, encounters, provider_ids),
+      MEDADMIN_START_DATE = as.Date(ma$admin_at),
+      MEDADMIN_START_TIME = format(ma$admin_at, "%H:%M"),
+      # A dose is given at a point in time. The reference CDW leaves both stop
+      # fields null on all 97,812 of its rows for the same reason.
+      MEDADMIN_STOP_DATE = as.Date(NA),
+      MEDADMIN_STOP_TIME = NA_character_,
+      MEDADMIN_TYPE = ma$type,
+      MEDADMIN_CODE = ma$code,
+      MEDADMIN_DOSE_ADMIN = parsed$dose,
+      MEDADMIN_DOSE_ADMIN_UNIT = parsed$unit,
+      MEDADMIN_ROUTE = .parse_med_route(ma$med_name),
+      MEDADMIN_SOURCE = "OD",
+      RAW_MEDADMIN_CODE = ma$rxcui,
+      RAW_MEDADMIN_DOSE_ADMIN = ifelse(is.na(parsed$dose), NA_character_,
+                                       as.character(parsed$dose)),
+      RAW_MEDADMIN_DOSE_ADMIN_UNIT = parsed$unit,
+      RAW_MEDADMIN_MED_NAME = ma$med_name,
+      RAW_MEDADMIN_ROUTE = .parse_med_route(ma$med_name),
+      CDW_Source = "SYNTHEA",
+      CDW_UpdatedDTTM = CURRENT_DATETIME,
+      GPC_FLAG = "Y",
+      # UID, MPI_LID and MPI_SRC are left to default to NULL. This table keeps
+      # the CDM DDL, where UID is an int, while the loader's UID is the "PAT…"
+      # string it shares with PATID and so cannot be stored there. The
+      # reference CDW leaves all three null on every row for the same reason.
+      stringsAsFactors = FALSE
+    )
+
+    cat("  MED_ADMIN:", format(sum(!is_floor), big.mark = ","), "linked to an order,",
+        format(sum(is_floor), big.mark = ","), "floor stock (",
+        sprintf("%.0f%%", 100 * mean(is_floor)), ")\n")
+
+    .write_table_batched(con_cdw, "MED_ADMIN", med_admin_df, overwrite = overwrite,
+                         batch_size = batch_size, preserve_schema = TRUE)
+    cat("  MED_ADMIN:", nrow(med_admin_df), "records\n")
+
+    if (is.null(prior_seed)) {
+      suppressWarnings(rm(".Random.seed", envir = .GlobalEnv))
+    } else {
+      assign(".Random.seed", prior_seed, envir = .GlobalEnv)
+    }
   }
 
   # ============================================================================
